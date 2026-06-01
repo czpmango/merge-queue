@@ -1,0 +1,387 @@
+# Merge Queue – Enqueue (Reusable)
+#
+# Called by consumer repos when a PR is labeled or converted from draft to ready.
+# Checks eligibility, appends the PR to the queue, and triggers mq-process if thresholds are met.
+
+name: _mq-enqueue
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue (e.g. master, main)'
+        type: string
+        default: 'master'
+      required_approvals:
+        description: 'Minimum number of approved reviews required'
+        type: number
+        default: 2
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: merge-queue-enqueue
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  enqueue:
+    name: enqueue
+    runs-on: ubuntu-24.04
+    if: |
+      (github.event.action == 'labeled' &&
+       (github.event.label.name == 'merge-queue' || github.event.label.name == 'merge-queue-auto-merge')) ||
+      (github.event.action == 'ready_for_review' &&
+       (contains(toJSON(github.event.pull_request.labels.*.name), 'merge-queue') ||
+        contains(toJSON(github.event.pull_request.labels.*.name), 'merge-queue-auto-merge')))
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Wait for concurrent dequeue to finish
+        if: github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number }}"
+          TIMEOUT=60
+          ELAPSED=0
+
+          while [[ $ELAPSED -lt $TIMEOUT ]]; do
+            ACTIVE=$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/mq-dequeue.yml/runs?per_page=20" \
+              --jq "[.workflow_runs[] | select(
+                (.status == \"in_progress\" or .status == \"queued\" or .status == \"waiting\") and
+                any(.pull_requests[]?; .number == ${PR_NUM})
+              )] | length" 2>/dev/null || echo "0")
+
+            [[ "$ACTIVE" -eq 0 ]] && break
+
+            echo "Waiting for mq-dequeue (${ACTIVE} run(s)) for PR #${PR_NUM}... (${ELAPSED}s elapsed)"
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+
+          if [[ $ELAPSED -ge $TIMEOUT ]]; then
+            echo "Warning: timed out waiting for mq-dequeue; proceeding anyway."
+          fi
+
+      - name: Check for conflicting labels
+        if: github.event.action == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number }}"
+          ADDED="${{ github.event.label.name }}"
+
+          if [[ "$ADDED" == "merge-queue" ]]; then
+            CONFLICT="merge-queue-auto-merge"
+          else
+            CONFLICT="merge-queue"
+          fi
+
+          sleep 2
+
+          LABELS=$(gh api "repos/${{ github.repository }}/issues/${PR_NUM}/labels" \
+            --jq '[.[].name] | join(",")' 2>/dev/null || echo "")
+
+          if echo ",$LABELS," | grep -q ",$CONFLICT,"; then
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ **Merge Queue**: Cannot enqueue — \`${ADDED}\` and \`${CONFLICT}\` are mutually exclusive. Please remove \`${CONFLICT}\` first."
+            exit 1
+          fi
+
+      - name: Resolve PR number and SHA
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number }}"
+
+          for i in 1 2; do
+            PR_JSON=$(gh api repos/${{ github.repository }}/pulls/${PR_NUM})
+            MERGEABLE_STATE=$(echo "$PR_JSON" | jq -r '.mergeable_state')
+            [[ "$MERGEABLE_STATE" != "unknown" ]] && break
+            echo "mergeable_state=unknown, waiting 10s..." && sleep 10
+          done
+
+          echo "pr_num=${PR_NUM}" >> "$GITHUB_OUTPUT"
+          echo "pr_sha=$(echo "$PR_JSON" | jq -r '.head.sha')" >> "$GITHUB_OUTPUT"
+          echo "pr_title=$(echo "$PR_JSON" | jq -r '.title')" >> "$GITHUB_OUTPUT"
+          echo "pr_author=$(echo "$PR_JSON" | jq -r '.user.login')" >> "$GITHUB_OUTPUT"
+          echo "pr_state=$(echo "$PR_JSON" | jq -r '.state')" >> "$GITHUB_OUTPUT"
+          echo "pr_draft=${{ github.event.pull_request.draft }}" >> "$GITHUB_OUTPUT"
+          echo "pr_base=$(echo "$PR_JSON" | jq -r '.base.ref')" >> "$GITHUB_OUTPUT"
+          echo "mergeable_state=${MERGEABLE_STATE}" >> "$GITHUB_OUTPUT"
+          echo "pr_has_testing_label=$(echo "$PR_JSON" | jq '[.labels[].name] | contains(["ready-for-testing"])')" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event.action }}" == "labeled" && "${{ github.event.label.name }}" == "merge-queue-auto-merge" ]]; then
+            echo "auto_merge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "auto_merge=$(echo "$PR_JSON" | jq '[.labels[].name] | contains(["merge-queue-auto-merge"])')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check PR eligibility
+        id: eligibility
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          PR_NUM: ${{ steps.pr.outputs.pr_num }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          REQUIRED_APPROVALS: ${{ inputs.required_approvals }}
+        run: |
+          REASON=""
+
+          if [[ "${{ steps.pr.outputs.pr_state }}" != "open" ]]; then
+            REASON="PR is not open (state: ${{ steps.pr.outputs.pr_state }})"
+          elif [[ "${{ steps.pr.outputs.pr_draft }}" == "true" ]]; then
+            REASON="PR is a draft and cannot be enqueued"
+          elif [[ "${{ steps.pr.outputs.pr_has_testing_label }}" == "true" ]]; then
+            REASON="PR has the 'ready-for-testing' label; the two labels are mutually exclusive — remove 'ready-for-testing' before enqueueing"
+          elif [[ "${{ steps.pr.outputs.pr_base }}" != "${TARGET_BRANCH}" ]]; then
+            REASON="PR target branch is not ${TARGET_BRANCH} (base: ${{ steps.pr.outputs.pr_base }})"
+          elif [[ "${{ steps.pr.outputs.mergeable_state }}" == "dirty" ]]; then
+            REASON="PR has merge conflicts (mergeable_state: dirty)"
+          else
+            APPROVE_COUNT=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}/reviews" \
+              --jq '[group_by(.user.login)[] | sort_by(.submitted_at) | last | select(.state == "APPROVED")] | length')
+            if [[ "$APPROVE_COUNT" -lt "$REQUIRED_APPROVALS" ]]; then
+              REASON="PR requires at least ${REQUIRED_APPROVALS} approved reviews (current: ${APPROVE_COUNT})"
+            else
+              REVIEW_DECISION=$(gh pr view "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --json reviewDecision -q '.reviewDecision')
+              if [[ "$REVIEW_DECISION" == "CHANGES_REQUESTED" ]]; then
+                REASON="PR has changes requested; resolve all change requests before enqueueing"
+              elif [[ "$REVIEW_DECISION" == "REVIEW_REQUIRED" ]]; then
+                ORG="${{ github.repository_owner }}"
+                PENDING=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" \
+                  --jq '([.requested_reviewers[] | "@" + .login] + [.requested_teams[] | "@" + "'"${ORG}"'" + "/" + .slug]) | join(", ")')
+                REASON="PR requires approval from all required reviewers; still pending: ${PENDING}"
+              fi
+            fi
+          fi
+
+          if [[ -n "$REASON" ]]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+          else
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment on ineligible PR
+        if: steps.eligibility.outputs.eligible == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          PR_NUM: ${{ steps.pr.outputs.pr_num }}
+        run: |
+          gh pr comment "${PR_NUM}" \
+            --repo "${{ github.repository }}" \
+            --body "❌ **Merge Queue**: Failed to enqueue — ${{ steps.eligibility.outputs.reason }}"
+          exit 1
+
+      - name: Check conflicts with queued PRs
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          NEW_PR: ${{ steps.pr.outputs.pr_num }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_PRS=$(echo "$STATE" | jq -r '.queue[].pr')
+
+          if [[ -z "$QUEUE_PRS" ]]; then
+            echo "Queue is empty — no conflict check needed"
+            exit 0
+          fi
+
+          git config user.name "Merge Queue Bot"
+          git config user.email "mq-bot@users.noreply.github.com"
+
+          git fetch origin "${TARGET_BRANCH}"
+
+          for PR_NUM in $QUEUE_PRS; do
+            git fetch origin "pull/${PR_NUM}/head:pr-head-${PR_NUM}"
+          done
+          git fetch origin "pull/${NEW_PR}/head:pr-head-${NEW_PR}"
+
+          git checkout -b mq-enqueue-check "origin/${TARGET_BRANCH}"
+
+          CONFLICT_WITH=""
+          for PR_NUM in $QUEUE_PRS; do
+            git checkout -b "pr-tmp-${PR_NUM}" "pr-head-${PR_NUM}"
+            if git rebase mq-enqueue-check; then
+              git checkout mq-enqueue-check
+              git merge --ff-only "pr-tmp-${PR_NUM}"
+            else
+              git rebase --abort
+              git checkout mq-enqueue-check
+              echo "Warning: queued PR #${PR_NUM} could not rebase cleanly (skipping for conflict check)"
+              git branch -D "pr-tmp-${PR_NUM}" 2>/dev/null || true
+              continue
+            fi
+            git branch -D "pr-tmp-${PR_NUM}" 2>/dev/null || true
+
+            git checkout -b "pr-new-test" "pr-head-${NEW_PR}"
+            if ! git rebase mq-enqueue-check > /dev/null 2>&1; then
+              git rebase --abort
+              CONFLICT_WITH="${PR_NUM}"
+            fi
+            git checkout mq-enqueue-check
+            git branch -D "pr-new-test" 2>/dev/null || true
+
+            [[ -n "$CONFLICT_WITH" ]] && break
+          done
+
+          if [[ -n "$CONFLICT_WITH" ]]; then
+            CONFLICT_TITLE=$(gh pr view "${CONFLICT_WITH}" \
+              --repo "${{ github.repository }}" \
+              --json title -q '.title' 2>/dev/null || echo "PR #${CONFLICT_WITH}")
+            gh pr comment "${NEW_PR}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ **Merge Queue**: Cannot enqueue — PR #${NEW_PR} has rebase conflicts with PR #${CONFLICT_WITH} (_${CONFLICT_TITLE}_) which is already in the queue. Please coordinate with @$(gh pr view "${CONFLICT_WITH}" --repo "${{ github.repository }}" --json author -q '.author.login' 2>/dev/null || echo 'the PR author'), or wait for the current batch to merge before re-enqueueing."
+            exit 1
+          fi
+
+          git checkout -b "pr-tmp-${NEW_PR}" "pr-head-${NEW_PR}"
+          if git rebase mq-enqueue-check; then
+            echo "✅ No conflicts detected with queued PRs"
+          else
+            git rebase --abort
+            gh pr comment "${NEW_PR}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ **Merge Queue**: Cannot enqueue — PR #${NEW_PR} has rebase conflicts with the current queue. Please rebase onto the latest ${TARGET_BRANCH} and re-enqueue."
+            exit 1
+          fi
+
+      - name: Enqueue PR
+        if: steps.eligibility.outputs.eligible == 'true'
+        id: do_enqueue
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          AUTO_MERGE_FLAG=""
+          if [[ "${{ steps.pr.outputs.auto_merge }}" == "true" ]]; then
+            AUTO_MERGE_FLAG="--auto-merge"
+          fi
+          MQ_RESULT=$(python3 .mq-tools/scripts/mq.py enqueue \
+            --pr "${{ steps.pr.outputs.pr_num }}" \
+            --sha "${{ steps.pr.outputs.pr_sha }}" \
+            --title "${{ steps.pr.outputs.pr_title }}" \
+            --author "${{ steps.pr.outputs.pr_author }}" \
+            ${AUTO_MERGE_FLAG})
+          echo "enqueue result: ${MQ_RESULT}"
+          POS=$(echo "${MQ_RESULT}" | jq -r '.position')
+          QLEN=$(echo "${MQ_RESULT}" | jq -r '.queue_length')
+          QUEUE_LIST=$(echo "${MQ_RESULT}" | jq -r '.queue | to_entries[] | "\(.key + 1). #\(.value.pr) — \(.value.title) (@\(.value.author))"')
+          echo "position=${POS}" >> "$GITHUB_OUTPUT"
+          echo "queue_length=${QLEN}" >> "$GITHUB_OUTPUT"
+          echo "queue_list<<MQ_EOF" >> "$GITHUB_OUTPUT"
+          echo "${QUEUE_LIST}" >> "$GITHUB_OUTPUT"
+          echo "MQ_EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on enqueued PR
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          PR_NUM: ${{ steps.pr.outputs.pr_num }}
+        run: |
+          if [[ "${{ steps.pr.outputs.auto_merge }}" == "true" ]]; then
+            MODE_LINE="Mode: **auto-merge** — the batch will merge into ${TARGET_BRANCH} automatically once CI passes."
+          else
+            MODE_LINE="Mode: **manual** — you will need to \`/approve-merge\` after CI passes."
+          fi
+          {
+            echo "🚀 **Merge Queue**: PR #${PR_NUM} added to queue at position ${{ steps.do_enqueue.outputs.position }} (queue size: ${{ steps.do_enqueue.outputs.queue_length }})"
+            echo ""
+            echo "${MODE_LINE}"
+            echo ""
+            echo "**Current queue:**"
+            echo "${{ steps.do_enqueue.outputs.queue_list }}"
+          } > /tmp/mq-comment.md
+          gh pr comment "${PR_NUM}" \
+            --repo "${{ github.repository }}" \
+            --body-file /tmp/mq-comment.md
+          gh api "repos/${{ github.repository }}/statuses/${{ steps.pr.outputs.pr_sha }}" \
+            -X POST \
+            -f state=pending \
+            -f context="merge-queue / CI" \
+            -f description="Queued in merge queue — waiting for batch" \
+            -f target_url="https://github.com/${{ github.repository }}/actions"
+
+      - name: Notify queue for /mq-ci or inform about running batch
+        if: steps.eligibility.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          NEW_PR="${{ steps.pr.outputs.pr_num }}"
+          SIZE_THRESHOLD="${{ vars.MQ_BATCH_SIZE_THRESHOLD || '3' }}"
+          WAIT_THRESHOLD="${{ vars.MQ_WAIT_MINUTES || '5' }}"
+
+          if python3 .mq-tools/scripts/mq.py has-batch; then
+            gh pr comment "${NEW_PR}" \
+              --repo "${{ github.repository }}" \
+              --body "⏳ **Merge Queue**: A CI batch is currently running. PR #${NEW_PR} will be notified here when the current batch finishes and it's time to start the next one."
+            exit 0
+          fi
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_SIZE=$(echo "$STATE" | jq '.queue | length')
+          QUEUE_TABLE=$(echo "$STATE" | jq -r '
+            .queue | to_entries[] |
+            "  " + (.key + 1 | tostring) + ". #" + (.value.pr | tostring) + " — " + .value.title + " (@" + .value.author + ")" +
+            if .value.auto_merge then " ⚡ auto-merge" else " 🔒 /approve-merge required" end
+          ')
+          PR_LIST=$(echo "$STATE" | jq -r '.queue[].pr')
+
+          OLDEST_AT=$(echo "$STATE" | jq -r '.queue[0].enqueued_at // empty')
+          WAIT_EXCEEDED=false
+          if [[ -n "$OLDEST_AT" ]]; then
+            OLDEST_TS=$(date -d "$OLDEST_AT" +%s 2>/dev/null || date -jf "%Y-%m-%dT%H:%M:%S" "${OLDEST_AT%%.*}" +%s 2>/dev/null || echo 0)
+            NOW_TS=$(date -u +%s)
+            ELAPSED_MINUTES=$(( (NOW_TS - OLDEST_TS) / 60 ))
+            [[ "$ELAPSED_MINUTES" -ge "$WAIT_THRESHOLD" ]] && WAIT_EXCEEDED=true
+          fi
+
+          if [[ "$QUEUE_SIZE" -ge "$SIZE_THRESHOLD" || "$WAIT_EXCEEDED" == "true" ]]; then
+            echo "Auto-trigger: queue_size=${QUEUE_SIZE} (threshold=${SIZE_THRESHOLD}), wait_exceeded=${WAIT_EXCEEDED} (threshold=${WAIT_THRESHOLD}m)"
+            gh workflow run mq-process.yml \
+              --repo "${{ github.repository }}" \
+              --ref "${TARGET_BRANCH}" \
+              --field reason="auto-triggered: queue_size=${QUEUE_SIZE}, wait_exceeded=${WAIT_EXCEEDED}"
+            for PR_NUM in $PR_LIST; do
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "🚀 **Merge Queue**: CI batch auto-triggered (queue size: ${QUEUE_SIZE}, size threshold: ${SIZE_THRESHOLD}, wait threshold: ${WAIT_THRESHOLD}m). Building the batch branch now."
+            done
+          else
+            BODY=$(printf '🚦 **Merge Queue**: Ready to start CI!\n\n**Current queue (%s PR(s)):**\n%s\n\nCI will auto-start when queue reaches **%s PRs** or the oldest PR has waited **%s minutes**.\nYou can also start it now by replying:\n\n```\n/mq-ci\n```\n\n> ⚡ auto-merge after CI passes  |  🔒 author must `/approve-merge` after CI passes' \
+              "$QUEUE_SIZE" "$QUEUE_TABLE" "$SIZE_THRESHOLD" "$WAIT_THRESHOLD")
+            for PR_NUM in $PR_LIST; do
+              echo "$BODY" > /tmp/mq-notify.md
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body-file /tmp/mq-notify.md
+            done
+
+            gh workflow run mq-auto-start.yml \
+              --repo "${{ github.repository }}" \
+              --ref "${TARGET_BRANCH}"
+          fi

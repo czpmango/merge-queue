@@ -1,0 +1,220 @@
+# Merge Queue – Vote (Reusable)
+#
+# Called by consumer repos when a PR author comments "/approve-merge".
+# Records the vote and triggers finalize when all votes are collected.
+
+name: _mq-vote
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: merge-queue-state
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  vote:
+    name: vote
+    runs-on: ubuntu-24.04
+    if: |
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.type != 'Bot' &&
+      github.event.comment.user.login != 'github-actions[bot]' &&
+      startsWith(github.event.comment.body, '/approve-merge')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Resolve PR and verify commenter is the author
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.issue.number }}"
+          COMMENTER="${{ github.event.comment.user.login }}"
+
+          PR_JSON=$(gh api repos/${{ github.repository }}/pulls/${PR_NUM})
+          PR_AUTHOR=$(echo "$PR_JSON" | jq -r '.user.login')
+
+          echo "pr_num=${PR_NUM}" >> "$GITHUB_OUTPUT"
+          echo "pr_author=${PR_AUTHOR}" >> "$GITHUB_OUTPUT"
+          echo "commenter=${COMMENTER}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$COMMENTER" != "$PR_AUTHOR" ]]; then
+            echo "is_author=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_author=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reject vote from non-author
+        if: steps.pr.outputs.is_author == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ steps.pr.outputs.pr_num }}" \
+            --repo "${{ github.repository }}" \
+            --body "⚠️ **Merge Queue**: Only the PR author (@${{ steps.pr.outputs.pr_author }}) can cast the vote for PR #${{ steps.pr.outputs.pr_num }}."
+          exit 0
+
+      - name: Check PR is in an active batch
+        id: batch_check
+        if: steps.pr.outputs.is_author == 'true'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          PR_NUM="${{ steps.pr.outputs.pr_num }}"
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+
+          IN_BATCH=$(echo "$STATE" | jq --argjson n "$PR_NUM" \
+            '.current_batch != null and (.current_batch.prs | contains([$n]))')
+          AUTO_MERGE=$(echo "$STATE" | jq -r --argjson n "$PR_NUM" '
+            if .current_batch == null then "false"
+            else ((.current_batch.pr_details // []) | map(select(.pr == $n))[0] | .auto_merge // false) | tostring
+            end
+          ')
+
+          echo "in_batch=${IN_BATCH}" >> "$GITHUB_OUTPUT"
+          echo "auto_merge=${AUTO_MERGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Reject vote if PR not in active batch
+        if: steps.pr.outputs.is_author == 'true' && steps.batch_check.outputs.in_batch == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ steps.pr.outputs.pr_num }}" \
+            --repo "${{ github.repository }}" \
+            --body "⚠️ **Merge Queue**: PR #${{ steps.pr.outputs.pr_num }} is not part of an active batch awaiting votes."
+          exit 0
+
+      - name: Reject vote if this PR is auto-merge
+        if: steps.pr.outputs.is_author == 'true' && steps.batch_check.outputs.in_batch == 'true' && steps.batch_check.outputs.auto_merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ steps.pr.outputs.pr_num }}" \
+            --repo "${{ github.repository }}" \
+            --body "ℹ️ **Merge Queue**: PR #${{ steps.pr.outputs.pr_num }} is configured for auto-merge — no vote is needed for this PR."
+          exit 0
+
+      - name: Record vote
+        id: add_vote
+        if: steps.pr.outputs.is_author == 'true' && steps.batch_check.outputs.in_batch == 'true' && steps.batch_check.outputs.auto_merge == 'false'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          RESULT=$(python3 .mq-tools/scripts/mq.py add-vote \
+            --pr "${{ steps.pr.outputs.pr_num }}" \
+            --voter "${{ steps.pr.outputs.commenter }}")
+          echo "add_vote_result=${RESULT}" >> "$GITHUB_OUTPUT"
+          echo "ok=$(echo "$RESULT" | jq -r '.ok')" >> "$GITHUB_OUTPUT"
+
+      - name: Check if all votes collected
+        id: check_votes
+        if: steps.add_vote.outputs.ok == 'true'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          RESULT=$(python3 .mq-tools/scripts/mq.py check-votes || true)
+          ALL=$(echo "$RESULT" | jq -r '.all_approved')
+          PENDING=$(echo "$RESULT" | jq -c '.pending // []')
+          echo "all_approved=${ALL}" >> "$GITHUB_OUTPUT"
+          echo "pending=${PENDING}" >> "$GITHUB_OUTPUT"
+
+      - name: Notify all batch authors — vote recorded, still waiting
+        if: steps.add_vote.outputs.ok == 'true' && steps.check_votes.outputs.all_approved == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          VOTED_PR="${{ steps.pr.outputs.pr_num }}"
+          VOTED_BY="@${{ steps.pr.outputs.commenter }}"
+          PENDING='${{ steps.check_votes.outputs.pending }}'
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          BATCH=$(echo "$STATE" | jq -c '.current_batch')
+
+          STATUS_TABLE=$(echo "$BATCH" | jq -r --argjson pending "$PENDING" '
+            .pr_details[] |
+            if .auto_merge then
+              "  - #" + (.pr | tostring) + " — " + .title + " (@" + .author + ") ⚡ auto-merge"
+            elif ($pending | contains([.pr])) then
+              "  - #" + (.pr | tostring) + " — " + .title + " (@" + .author + ") ⏳ awaiting /approve-merge"
+            else
+              "  - #" + (.pr | tostring) + " — " + .title + " (@" + .author + ") ✅ approved"
+            end
+          ')
+
+          PENDING_MENTIONS=$(echo "$PENDING" | jq -r '.[] | "#\(.)"' | tr '\n' ' ')
+
+          BODY=$(printf '🗳️ **Merge Queue**: %s approved PR #%s.\n\n**Batch vote status:**\n%s\n\nStill waiting for: %s' \
+            "$VOTED_BY" "$VOTED_PR" "$STATUS_TABLE" "$PENDING_MENTIONS")
+
+          ALL_PRS=$(echo "$BATCH" | jq -r '.prs[]')
+          for PR_NUM in $ALL_PRS; do
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "$BODY"
+          done
+
+      - name: Notify all batch authors — all votes collected, triggering merge
+        if: steps.add_vote.outputs.ok == 'true' && steps.check_votes.outputs.all_approved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          VOTED_BY="@${{ steps.pr.outputs.commenter }}"
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          BATCH=$(echo "$STATE" | jq -c '.current_batch')
+
+          STATUS_TABLE=$(echo "$BATCH" | jq -r '
+            .pr_details[] |
+            if .auto_merge then
+              "  - #" + (.pr | tostring) + " — " + .title + " (@" + .author + ") ⚡ auto-merge"
+            else
+              "  - #" + (.pr | tostring) + " — " + .title + " (@" + .author + ") ✅ approved"
+            end
+          ')
+
+          BODY=$(printf '🎉 **Merge Queue**: All required approvals collected (last vote by %s)!\n\n**Batch status:**\n%s\n\nTriggering merge now…' \
+            "$VOTED_BY" "$STATUS_TABLE")
+
+          ALL_PRS=$(echo "$BATCH" | jq -r '.prs[]')
+          for PR_NUM in $ALL_PRS; do
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "$BODY"
+          done
+
+      - name: Trigger mq-finalize to perform merge
+        if: steps.add_vote.outputs.ok == 'true' && steps.check_votes.outputs.all_approved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          gh workflow run mq-finalize.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${TARGET_BRANCH}" \
+            --field triggered_by="all-votes-approved"

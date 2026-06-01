@@ -1,0 +1,16 @@
+# Merge Queue – Dequeue trigger
+# Copy this file to your repo's .github/workflows/mq-dequeue.yml
+name: MQ Dequeue
+
+on:
+  pull_request:
+    types: [unlabeled, closed, converted_to_draft]
+    branches:
+      - master  # Change to your target branch
+
+jobs:
+  dequeue:
+    uses: czpmango/merge-queue/.github/workflows/_mq-dequeue.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

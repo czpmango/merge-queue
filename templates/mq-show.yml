@@ -1,0 +1,14 @@
+# Merge Queue – Show Status trigger
+# Copy this file to your repo's .github/workflows/mq-show.yml
+name: MQ Show
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  show:
+    uses: czpmango/merge-queue/.github/workflows/_mq-show.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

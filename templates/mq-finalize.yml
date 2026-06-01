@@ -1,0 +1,24 @@
+# Merge Queue – Finalize trigger
+# Copy this file to your repo's .github/workflows/mq-finalize.yml
+#
+# IMPORTANT: The "workflows" field must match the exact "name" of your
+# mq-ci.yml workflow (default: "MQ CI").
+name: MQ Finalize
+
+on:
+  workflow_run:
+    workflows: ["MQ CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      triggered_by:
+        description: 'Who or what triggered this dispatch'
+        required: false
+        default: 'vote'
+
+jobs:
+  finalize:
+    uses: czpmango/merge-queue/.github/workflows/_mq-finalize.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

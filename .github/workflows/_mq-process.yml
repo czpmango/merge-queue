@@ -1,0 +1,232 @@
+# Merge Queue – Process (Reusable)
+#
+# Called by consumer repos via workflow_dispatch (from mq-start, mq-finalize, or mq-dequeue).
+# Takes PRs from the queue head, rebases them onto the target branch, and pushes
+# a temporary mq/master-* branch to trigger CI.
+
+name: _mq-process
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: merge-queue-process
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  process:
+    name: process
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Configure git identity
+        run: |
+          git config user.name "Merge Queue Bot"
+          git config user.email "mq-bot@users.noreply.github.com"
+
+      - name: Check queue state
+        id: check
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+          echo "queue_length=${QUEUE_LEN}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$QUEUE_LEN" -eq 0 ]]; then
+            echo "Queue is empty, nothing to process"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if python3 .mq-tools/scripts/mq.py has-batch; then
+            echo "Batch already running, skipping"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Start batch
+        if: steps.check.outputs.should_run == 'true'
+        id: batch
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+          MQ_MAX_BATCH: ${{ vars.MQ_MAX_BATCH || '5' }}
+        run: |
+          BATCH=$(python3 .mq-tools/scripts/mq.py start-batch --max "${MQ_MAX_BATCH}")
+          echo "batch=${BATCH}" >> "$GITHUB_OUTPUT"
+          echo "batch_prs=$(echo "$BATCH" | jq -c '[.pr_details[].pr]')" >> "$GITHUB_OUTPUT"
+          PR_LIST=$(echo "$BATCH" | jq -r '.pr_details[].pr' | tr '\n' ' ')
+          echo "pr_list=${PR_LIST}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch target branch and all batch PR heads
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          git fetch origin "${TARGET_BRANCH}"
+          for PR_NUM in ${{ steps.batch.outputs.pr_list }}; do
+            git fetch origin "pull/${PR_NUM}/head:pr-head-${PR_NUM}"
+          done
+
+      - name: Rebase and merge batch PRs onto target branch
+        if: steps.check.outputs.should_run == 'true'
+        id: build_branch
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_BATCH: ${{ steps.batch.outputs.batch }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          git checkout -b mq-work "origin/${TARGET_BRANCH}"
+          BASE_SHA=$(git rev-parse HEAD)
+          BASE_SHORT=$(git rev-parse --short HEAD)
+          TS=$(date -u +%Y%m%d-%H%M%S)
+          MQ_BRANCH="mq/${TARGET_BRANCH}-${BASE_SHORT}-${TS}"
+
+          FAILED_PRS=()
+          INCLUDED_PRS=()
+
+          for PR_NUM in ${{ steps.batch.outputs.pr_list }}; do
+            echo "=== Rebasing PR #${PR_NUM} ==="
+            git checkout -b "pr-tmp-${PR_NUM}" "pr-head-${PR_NUM}"
+
+            if git rebase mq-work; then
+              git checkout mq-work
+              git merge --ff-only "pr-tmp-${PR_NUM}"
+              git branch -D "pr-tmp-${PR_NUM}"
+              INCLUDED_PRS+=("$PR_NUM")
+              echo "PR #${PR_NUM} rebased successfully"
+            else
+              git rebase --abort
+              git checkout mq-work
+              git branch -D "pr-tmp-${PR_NUM}" 2>/dev/null || true
+              FAILED_PRS+=("$PR_NUM")
+              echo "PR #${PR_NUM} has rebase conflict, excluding from batch"
+
+              python3 .mq-tools/scripts/mq.py remove-from-batch --pr "${PR_NUM}"
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "⚠️ **Merge Queue**: PR #${PR_NUM} has been removed from the queue due to a rebase conflict with another PR in this batch. Please rebase your branch onto the latest ${TARGET_BRANCH} and re-enqueue."
+              gh api -X DELETE "repos/${{ github.repository }}/issues/${PR_NUM}/labels/merge-queue" \
+                2>/dev/null || true
+              gh api -X DELETE "repos/${{ github.repository }}/issues/${PR_NUM}/labels/merge-queue-auto-merge" \
+                2>/dev/null || true
+              PR_SHA=$(git rev-parse "pr-head-${PR_NUM}" 2>/dev/null || true)
+              if [[ -n "${PR_SHA}" ]]; then
+                gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                  -X POST \
+                  -f state=error \
+                  -f context="merge-queue / CI" \
+                  -f description="Removed from merge queue: rebase conflict" \
+                  -f target_url="https://github.com/${{ github.repository }}/actions"
+              fi
+            fi
+          done
+
+          if [[ ${#INCLUDED_PRS[@]} -eq 0 ]]; then
+            echo "All PRs in batch had conflicts, nothing to build"
+            echo "has_branch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "branch=${MQ_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "base_short=${BASE_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "included_prs=${INCLUDED_PRS[*]}" >> "$GITHUB_OUTPUT"
+          echo "has_branch=true" >> "$GITHUB_OUTPUT"
+
+          python3 .mq-tools/scripts/mq.py update-batch-branch \
+            --branch "${MQ_BRANCH}" \
+            --base-sha "${BASE_SHA}"
+
+          LOCAL_BRANCH_SHA=$(git rev-parse mq-work)
+          if git push origin "mq-work:${MQ_BRANCH}"; then
+            echo "Pushed temporary branch ${MQ_BRANCH}"
+          else
+            REMOTE_BRANCH_SHA=$(git ls-remote origin "refs/heads/${MQ_BRANCH}" | awk '{print $1}')
+            if [[ -n "${REMOTE_BRANCH_SHA}" && "${REMOTE_BRANCH_SHA}" == "${LOCAL_BRANCH_SHA}" ]]; then
+              echo "Push returned non-zero, but origin/${MQ_BRANCH} exists at ${REMOTE_BRANCH_SHA}; continuing"
+            else
+              echo "Push failed and ${MQ_BRANCH} is not present on origin at the expected SHA; restoring batch to queue"
+              python3 .mq-tools/scripts/mq.py restore-batch
+              BATCH="${MQ_BATCH}"
+              for PR_NUM in ${INCLUDED_PRS[*]}; do
+                gh pr comment "${PR_NUM}" \
+                  --repo "${{ github.repository }}" \
+                  --body "⚠️ **Merge Queue**: Failed to create the temporary MQ branch for this batch, so the batch was restored to the queue. Your PR is still queued; rerun:
+
+\`\`\`
+/mq-ci
+\`\`\`"
+                PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .sha')
+                if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+                  gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                    -X POST \
+                    -f state=error \
+                    -f context="merge-queue / CI" \
+                    -f description="Batch branch creation failed — restored to queue" \
+                    -f target_url="https://github.com/${{ github.repository }}/actions"
+                fi
+              done
+              exit 1
+            fi
+          fi
+
+      - name: Notify batch PRs that CI is running
+        if: steps.check.outputs.should_run == 'true' && steps.build_branch.outputs.has_branch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_BATCH: ${{ steps.batch.outputs.batch }}
+        run: |
+          MQ_BRANCH="${{ steps.build_branch.outputs.branch }}"
+          RUN_URL="https://github.com/${{ github.repository }}/actions/workflows/mq-ci.yml?query=branch%3A${MQ_BRANCH}"
+          BATCH="${MQ_BATCH}"
+          for PR_NUM in ${{ steps.build_branch.outputs.included_prs }}; do
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "🔄 **Merge Queue**: CI running on temporary branch \`${MQ_BRANCH}\` — [View Actions](${RUN_URL})"
+            PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .sha')
+            if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+              gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                -X POST \
+                -f state=pending \
+                -f context="merge-queue / CI" \
+                -f description="In merge queue batch — CI running" \
+                -f target_url="${RUN_URL}"
+            fi
+          done
+
+      - name: Clear batch if no valid PRs remain
+        if: steps.check.outputs.should_run == 'true' && steps.build_branch.outputs.has_branch == 'false'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          python3 .mq-tools/scripts/mq.py clear-batch

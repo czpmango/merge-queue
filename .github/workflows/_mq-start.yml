@@ -1,0 +1,131 @@
+# Merge Queue – Start Batch (Reusable)
+#
+# Called by consumer repos when a PR author comments "/mq-ci".
+# Verifies eligibility and triggers mq-process.
+
+name: _mq-start
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: mq-start-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  start:
+    name: start
+    runs-on: ubuntu-24.04
+    if: |
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.type != 'Bot' &&
+      github.event.comment.user.login != 'github-actions[bot]' &&
+      startsWith(github.event.comment.body, '/mq-ci')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Check queue state and commenter eligibility
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          COMMENTER="${{ github.event.comment.user.login }}"
+          PR_NUM="${{ github.event.issue.number }}"
+
+          if python3 .mq-tools/scripts/mq.py has-batch; then
+            echo "already_running=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "already_running=false" >> "$GITHUB_OUTPUT"
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+
+          if [[ "$QUEUE_LEN" -eq 0 ]]; then
+            echo "queue_empty=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "queue_empty=false" >> "$GITHUB_OUTPUT"
+
+          IS_QUEUED=$(echo "$STATE" | jq -r --arg user "$COMMENTER" \
+            '[.queue[].author] | contains([$user])')
+          echo "is_queued=${IS_QUEUED}" >> "$GITHUB_OUTPUT"
+
+      - name: Reply — batch already running
+        if: steps.check.outputs.already_running == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "⏳ **Merge Queue**: A CI batch is already running. Please wait for it to complete before starting a new one."
+
+      - name: Reply — queue is empty
+        if: steps.check.outputs.already_running == 'false' && steps.check.outputs.queue_empty == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "ℹ️ **Merge Queue**: The queue is currently empty. Add PRs with the \`merge-queue\` or \`merge-queue-auto-merge\` label before triggering CI."
+
+      - name: Reply — not authorized
+        if: steps.check.outputs.already_running == 'false' && steps.check.outputs.queue_empty == 'false' && steps.check.outputs.is_queued == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "⚠️ **Merge Queue**: Only the author of a **currently queued** PR can trigger \`/mq-ci\`. @${{ github.event.comment.user.login }} does not have a PR in the current queue."
+
+      - name: Trigger mq-process and notify all queued authors
+        if: steps.check.outputs.already_running == 'false' && steps.check.outputs.queue_empty == 'false' && steps.check.outputs.is_queued == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          TRIGGERER="@${{ github.event.comment.user.login }}"
+          TRIGGER_PR="${{ github.event.issue.number }}"
+
+          gh workflow run mq-process.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${TARGET_BRANCH}" \
+            --field reason="triggered by /mq-ci from ${TRIGGERER} on PR #${TRIGGER_PR}"
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          PR_LIST=$(echo "$STATE" | jq -r '.queue[].pr')
+          for PR_NUM in $PR_LIST; do
+            if [[ "$PR_NUM" == "$TRIGGER_PR" ]]; then
+              MSG="🚀 **Merge Queue**: CI batch triggered by you! Building the batch branch now — you will be notified here when CI starts running."
+            else
+              MSG="🚀 **Merge Queue**: CI batch triggered by ${TRIGGERER} (PR #${TRIGGER_PR}). Building the batch branch now — you will be notified here when CI starts running."
+            fi
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "${MSG}"
+          done

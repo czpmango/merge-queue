@@ -1,0 +1,16 @@
+# Merge Queue – Unlabel on Push trigger
+# Copy this file to your repo's .github/workflows/mq-unlabel-on-push.yml
+name: MQ Unlabel on Push
+
+on:
+  pull_request:
+    types: [synchronize]
+    branches:
+      - master  # Change to your target branch
+
+jobs:
+  unlabel:
+    uses: czpmango/merge-queue/.github/workflows/_mq-unlabel-on-push.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

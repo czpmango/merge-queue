@@ -1,0 +1,131 @@
+# Merge Queue – Auto Start (Reusable)
+#
+# Called by consumer repos on schedule or workflow_dispatch.
+# Auto-triggers mq-process when queue size or wait time thresholds are met.
+
+name: _mq-auto-start
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: mq-auto-start
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  auto-start:
+    name: auto-start
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Wait for threshold period (dispatch trigger)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          WAIT_THRESHOLD="${{ vars.MQ_WAIT_MINUTES || '5' }}"
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          OLDEST_AT=$(echo "$STATE" | jq -r '.queue[0].enqueued_at // empty')
+          if [[ -z "$OLDEST_AT" ]]; then
+            echo "Queue empty, nothing to wait for"
+            exit 0
+          fi
+          OLDEST_TS=$(date -d "$OLDEST_AT" +%s 2>/dev/null || echo 0)
+          NOW_TS=$(date -u +%s)
+          ELAPSED_S=$(( NOW_TS - OLDEST_TS ))
+          THRESHOLD_S=$(( WAIT_THRESHOLD * 60 ))
+          REMAINING=$(( THRESHOLD_S - ELAPSED_S ))
+          if [[ "$REMAINING" -gt 0 ]]; then
+            echo "Sleeping ${REMAINING}s until wait threshold is reached..."
+            sleep "$REMAINING"
+          fi
+
+      - name: Check thresholds and auto-trigger
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          SIZE_THRESHOLD: ${{ vars.MQ_BATCH_SIZE_THRESHOLD || '3' }}
+          WAIT_THRESHOLD: ${{ vars.MQ_WAIT_MINUTES || '5' }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          if python3 .mq-tools/scripts/mq.py has-batch; then
+            echo "Batch already running, nothing to do"
+            exit 0
+          fi
+
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_SIZE=$(echo "$STATE" | jq '.queue | length')
+
+          if [[ "$QUEUE_SIZE" -eq 0 ]]; then
+            echo "Queue is empty, nothing to do"
+            exit 0
+          fi
+
+          SIZE_MET=false
+          [[ "$QUEUE_SIZE" -ge "$SIZE_THRESHOLD" ]] && SIZE_MET=true
+
+          WAIT_MET=false
+          OLDEST_AT=$(echo "$STATE" | jq -r '.queue[0].enqueued_at // empty')
+          if [[ -n "$OLDEST_AT" ]]; then
+            OLDEST_TS=$(date -d "$OLDEST_AT" +%s 2>/dev/null || echo 0)
+            NOW_TS=$(date -u +%s)
+            ELAPSED_MINUTES=$(( (NOW_TS - OLDEST_TS) / 60 ))
+            echo "Oldest PR waiting: ${ELAPSED_MINUTES}m (threshold: ${WAIT_THRESHOLD}m)"
+            [[ "$ELAPSED_MINUTES" -ge "$WAIT_THRESHOLD" ]] && WAIT_MET=true
+          fi
+
+          if [[ "$SIZE_MET" == "false" && "$WAIT_MET" == "false" ]]; then
+            echo "Thresholds not met: queue_size=${QUEUE_SIZE}/${SIZE_THRESHOLD}, wait_met=${WAIT_MET}"
+            exit 0
+          fi
+
+          echo "Auto-triggering: queue_size=${QUEUE_SIZE} (size_met=${SIZE_MET}), wait_met=${WAIT_MET}"
+
+          gh workflow run mq-process.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${TARGET_BRANCH}" \
+            --field reason="auto-triggered by mq-auto-start: queue_size=${QUEUE_SIZE}, size_met=${SIZE_MET}, wait_met=${WAIT_MET}"
+
+          PR_LIST=$(echo "$STATE" | jq -r '.queue[].pr')
+          QUEUE_TABLE=$(echo "$STATE" | jq -r '
+            .queue | to_entries[] |
+            "  " + (.key + 1 | tostring) + ". #" + (.value.pr | tostring) + " — " + .value.title + " (@" + .value.author + ")" +
+            if .value.auto_merge then " ⚡ auto-merge" else " 🔒 /approve-merge required" end
+          ')
+          if [[ "$SIZE_MET" == "true" ]]; then
+            REASON="queue reached ${QUEUE_SIZE} PRs (threshold: ${SIZE_THRESHOLD})"
+          else
+            REASON="oldest PR has waited ${ELAPSED_MINUTES}m (threshold: ${WAIT_THRESHOLD}m)"
+          fi
+          BODY=$(printf '🚀 **Merge Queue**: CI batch auto-triggered — %s.\n\n**Batch (%s PR(s)):**\n%s' \
+            "$REASON" "$QUEUE_SIZE" "$QUEUE_TABLE")
+          for PR_NUM in $PR_LIST; do
+            echo "$BODY" > /tmp/mq-auto-notify.md
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/mq-auto-notify.md
+          done

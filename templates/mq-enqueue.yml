@@ -1,0 +1,16 @@
+# Merge Queue – Enqueue trigger
+# Copy this file to your repo's .github/workflows/mq-enqueue.yml
+name: MQ Enqueue
+
+on:
+  pull_request:
+    types: [labeled, ready_for_review]
+    branches:
+      - master  # Change to your target branch
+
+jobs:
+  enqueue:
+    uses: czpmango/merge-queue/.github/workflows/_mq-enqueue.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

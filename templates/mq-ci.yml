@@ -1,0 +1,101 @@
+# Merge Queue – CI (REPO-SPECIFIC)
+# Copy this file to your repo's .github/workflows/mq-ci.yml and customize
+# the CI job to match your project's build/test pipeline.
+#
+# This is the ONLY file that must be customized per repo.
+# The branch name pattern is: mq/<target_branch>-<base_short>-<timestamp>
+
+name: MQ CI
+
+on:
+  push:
+    branches:
+      - 'mq/master-*'  # Change 'master' to match your target branch
+
+concurrency:
+  group: mq-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Reports the CI run URL back to PR commit statuses
+  report-ci-url:
+    name: report CI URL
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: main
+          path: .mq-tools
+
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+          path: repo
+
+      - name: Update PR statuses with actual run URL
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}/repo
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          BATCH=$(echo "$STATE" | jq -c '.current_batch')
+          if [[ "$BATCH" == "null" || -z "$BATCH" ]]; then
+            echo "No active batch, nothing to update"
+            exit 0
+          fi
+          echo "$BATCH" | jq -r '.pr_details[] | "\(.pr) \(.sha)"' | while read -r PR_NUM PR_SHA; do
+            if [[ -z "$PR_SHA" || "$PR_SHA" == "null" ]]; then
+              continue
+            fi
+            gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+              -X POST \
+              -f state=pending \
+              -f context="merge-queue / CI" \
+              -f description="In merge queue batch — CI running" \
+              -f target_url="${RUN_URL}"
+            echo "PR #${PR_NUM}: updated target_url → ${RUN_URL}"
+          done
+
+  # Resolve the base SHA from the branch name for diff-based CI
+  resolve-base:
+    name: resolve base SHA
+    runs-on: ubuntu-24.04
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve base SHA from branch name
+        id: base
+        run: |
+          BRANCH="${GITHUB_REF#refs/heads/}"
+          # Branch format: mq/<target>-<base_short>-<timestamp>
+          BASE_SHORT=$(echo "$BRANCH" | sed 's|mq/[^-]*-\([a-f0-9]*\)-.*|\1|')
+          echo "sha=$(git rev-parse ${BASE_SHORT})" >> "$GITHUB_OUTPUT"
+
+  # =========================================================================
+  # YOUR CI GOES HERE
+  # Replace this job with your project's actual build/test pipeline.
+  # =========================================================================
+  ci:
+    name: CI
+    needs: resolve-base
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tests
+        run: |
+          echo "Base SHA: ${{ needs.resolve-base.outputs.base_sha }}"
+          echo "TODO: Replace this with your actual CI commands"
+          # Example:
+          # make build
+          # make test

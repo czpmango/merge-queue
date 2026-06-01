@@ -1,0 +1,115 @@
+# Merge Queue – Unlabel on Push (Reusable)
+#
+# Called by consumer repos when a PR receives a new commit (synchronize).
+# Removes MQ labels so the resulting unlabeled event triggers full dequeue.
+
+name: _mq-unlabel-on-push
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: mq-unlabel-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  unlabel-on-push:
+    name: unlabel-on-push
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Remove MQ labels so unlabeled event triggers dequeue
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number }}"
+          PUSH_HEAD="${{ github.event.pull_request.head.sha }}"
+
+          # Guard: if the PR is already queued with this SHA, labels were
+          # intentionally added after this push — skip unlabeling.
+          QUEUE_JSON=$(gh api \
+            "repos/${{ github.repository }}/contents/queue.json" \
+            --header "Accept: application/vnd.github.raw" \
+            --ref merge-queue-state \
+            2>/dev/null || echo "{}")
+
+          QUEUED_SHA=$(echo "$QUEUE_JSON" | jq -r \
+            --argjson n "${PR_NUM}" \
+            '(.queue // []) | map(select(.pr == $n)) | first | .sha // "none"' \
+            2>/dev/null || echo "none")
+
+          if [[ "$QUEUED_SHA" == "$PUSH_HEAD" ]]; then
+            echo "PR #${PR_NUM} is already queued with the current HEAD SHA (${PUSH_HEAD}) — labels were freshly added after this push, skipping unlabel."
+            exit 0
+          fi
+
+          # Guard: stale synchronize event — PUSH_HEAD is not the current PR HEAD
+          CURRENT_HEAD=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" \
+            --jq '.head.sha' 2>/dev/null || echo "unknown")
+          if [[ "$PUSH_HEAD" != "$CURRENT_HEAD" && "$CURRENT_HEAD" != "unknown" ]]; then
+            echo "PR #${PR_NUM}: event SHA (${PUSH_HEAD}) != current HEAD (${CURRENT_HEAD}) — stale synchronize event, skipping unlabel."
+            exit 0
+          fi
+
+          # Guard: merging lock — finalize is performing the merge
+          MERGING=$(echo "$QUEUE_JSON" | jq -r '.current_batch.merging // false' 2>/dev/null || echo "false")
+          if [[ "$MERGING" == "true" ]]; then
+            echo "PR #${PR_NUM} is in a batch currently being merged (merging lock set) — synchronize is from finalize rebase, skipping unlabel."
+            exit 0
+          fi
+
+          LABELS=$(gh api "repos/${{ github.repository }}/issues/${PR_NUM}/labels" \
+            --jq '[.[].name] | join(",")' 2>/dev/null || echo "")
+
+          if ! echo ",$LABELS," | grep -qE ",merge-queue(-auto-merge)?," ; then
+            echo "PR #${PR_NUM} has no MQ label — not in queue, nothing to do."
+            exit 0
+          fi
+
+          # Final guard: re-fetch queue.json to narrow TOCTOU window
+          QUEUE_JSON_FINAL=$(gh api \
+            "repos/${{ github.repository }}/contents/queue.json" \
+            --header "Accept: application/vnd.github.raw" \
+            --ref merge-queue-state \
+            2>/dev/null || echo "{}")
+          QUEUED_SHA_FINAL=$(echo "$QUEUE_JSON_FINAL" | jq -r \
+            --argjson n "${PR_NUM}" \
+            '(.queue // []) | map(select(.pr == $n)) | first | .sha // "none"' \
+            2>/dev/null || echo "none")
+          if [[ "$QUEUED_SHA_FINAL" == "$PUSH_HEAD" ]]; then
+            echo "Re-check: PR #${PR_NUM} is now queued with the current HEAD SHA — labels were freshly re-added after this push, skipping unlabel."
+            exit 0
+          fi
+
+          REMOVED=false
+          if echo ",$LABELS," | grep -q ",merge-queue,"; then
+            gh api -X DELETE "repos/${{ github.repository }}/issues/${PR_NUM}/labels/merge-queue" \
+              2>/dev/null || true
+            REMOVED=true
+          fi
+          if echo ",$LABELS," | grep -q ",merge-queue-auto-merge,"; then
+            gh api -X DELETE "repos/${{ github.repository }}/issues/${PR_NUM}/labels/merge-queue-auto-merge" \
+              2>/dev/null || true
+            REMOVED=true
+          fi
+
+          if [[ "$REMOVED" == "false" ]]; then
+            echo "PR #${PR_NUM} has no MQ label — not in queue, nothing to do."
+          else
+            echo "MQ label(s) removed from PR #${PR_NUM}; unlabeled event will trigger dequeue."
+          fi

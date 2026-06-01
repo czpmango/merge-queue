@@ -1,0 +1,18 @@
+# Merge Queue – Process trigger
+# Copy this file to your repo's .github/workflows/mq-process.yml
+name: MQ Process
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Why this run was triggered"
+        required: false
+        default: ""
+
+jobs:
+  process:
+    uses: czpmango/merge-queue/.github/workflows/_mq-process.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

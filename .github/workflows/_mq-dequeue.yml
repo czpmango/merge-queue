@@ -1,0 +1,191 @@
+# Merge Queue – Dequeue (Reusable)
+#
+# Called by consumer repos when a PR is unlabeled, closed, or converted to draft.
+# Removes the PR from queue state, cancels batch if affected, and triggers rebuild.
+
+name: _mq-dequeue
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: mq-queue-op-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  dequeue:
+    name: dequeue
+    runs-on: ubuntu-24.04
+    if: |
+      (github.event.action == 'unlabeled' &&
+       (github.event.label.name == 'merge-queue' || github.event.label.name == 'merge-queue-auto-merge')) ||
+      (github.event.action == 'closed' && github.event.pull_request.merged == false) ||
+      github.event.action == 'converted_to_draft'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Configure git identity
+        run: |
+          git config user.name "Merge Queue Bot"
+          git config user.email "mq-bot@users.noreply.github.com"
+
+      - name: Resolve PR number
+        id: pr
+        run: |
+          echo "pr_num=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+
+      - name: Guard stale unlabeled event
+        if: github.event.action == 'unlabeled'
+        id: stale_check
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ github.event.pull_request.number }}"
+          LABELS=$(gh api "repos/${{ github.repository }}/issues/${PR_NUM}/labels" \
+            --jq '[.[].name] | join(",")' 2>/dev/null || echo "")
+
+          if echo ",$LABELS," | grep -qE ",merge-queue(-auto-merge)?," ; then
+            echo "PR #${PR_NUM} currently has an MQ label — this unlabeled event is stale (label was re-added). Skipping dequeue."
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dequeue PR from state
+        if: steps.stale_check.outputs.stale != 'true'
+        id: dequeue
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          RESULT=$(python3 .mq-tools/scripts/mq.py dequeue --pr "${{ steps.pr.outputs.pr_num }}")
+          echo "result=${RESULT}" >> "$GITHUB_OUTPUT"
+          IN_BATCH=$(echo "$RESULT" | jq -r '.in_batch')
+          FOUND=$(echo "$RESULT" | jq -r '.found')
+          echo "in_batch=${IN_BATCH}" >> "$GITHUB_OUTPUT"
+          echo "found=${FOUND}" >> "$GITHUB_OUTPUT"
+
+      - name: Read MQ branch for cleanup
+        id: state
+        if: steps.dequeue.outputs.in_batch == 'true'
+        run: |
+          RESULT='${{ steps.dequeue.outputs.result }}'
+          MQ_BRANCH=$(echo "$RESULT" | jq -r '.batch_branch // ""')
+          echo "mq_branch=${MQ_BRANCH}" >> "$GITHUB_OUTPUT"
+          OTHER_PRS=$(echo "$RESULT" | jq -r '.other_prs | join(" ")')
+          echo "other_prs=${OTHER_PRS}" >> "$GITHUB_OUTPUT"
+
+      - name: Delete active batch branch
+        if: steps.dequeue.outputs.in_batch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          MQ_BRANCH="${{ steps.state.outputs.mq_branch }}"
+          if [[ -n "$MQ_BRANCH" ]]; then
+            git push origin --delete "${MQ_BRANCH}" 2>/dev/null || true
+            echo "Deleted temporary branch ${MQ_BRANCH}"
+          fi
+
+      - name: Notify other batch members of cancellation
+        if: steps.dequeue.outputs.in_batch == 'true' && steps.state.outputs.other_prs != ''
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          DEQUEUED_PR="${{ steps.pr.outputs.pr_num }}"
+          for PR_NUM in ${{ steps.state.outputs.other_prs }}; do
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "⚠️ **Merge Queue**: The active batch was cancelled — PR #${DEQUEUED_PR} received a new commit, which invalidated the shared batch branch. Your PR remains in the queue and will be automatically re-batched."
+            PR_SHA=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" --jq '.head.sha')
+            if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+              gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                -X POST \
+                -f state=pending \
+                -f context="merge-queue / CI" \
+                -f description="Batch cancelled — rebuilding with remaining PRs" \
+                -f target_url="https://github.com/${{ github.repository }}/actions"
+            fi
+          done
+
+      - name: Notify caller PR
+        if: steps.dequeue.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          PR_NUM="${{ steps.pr.outputs.pr_num }}"
+          if [[ "${{ github.event.action }}" == "converted_to_draft" ]]; then
+            EXTRA=" PR was converted to draft; re-enqueue after marking it ready for review."
+          elif [[ "${{ steps.dequeue.outputs.in_batch }}" == "true" ]]; then
+            EXTRA=" The active CI branch has been cancelled; remaining PRs will be re-batched."
+          else
+            EXTRA=""
+          fi
+          gh pr comment "${PR_NUM}" \
+            --repo "${{ github.repository }}" \
+            --body "🚫 **Merge Queue**: PR #${PR_NUM} removed from queue.${EXTRA}"
+          PR_SHA=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" --jq '.head.sha')
+          if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+            gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+              -X POST \
+              -f state=error \
+              -f context="merge-queue / CI" \
+              -f description="Removed from merge queue — re-enqueue to merge" \
+              -f target_url="https://github.com/${{ github.repository }}/actions"
+          fi
+
+      - name: Print queue state after dequeue
+        if: steps.dequeue.outputs.found == 'true'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          echo "=== Merge Queue state after dequeue ==="
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+          echo "Queue length: ${QUEUE_LEN}"
+          if [[ "$QUEUE_LEN" -gt 0 ]]; then
+            echo "$STATE" | jq -r '.queue | to_entries[] | "  \(.key + 1). #\(.value.pr) — \(.value.title) (@\(.value.author))"'
+          else
+            echo "  (empty)"
+          fi
+          echo "Active batch: $(echo "$STATE" | jq -c '.current_batch')"
+
+      - name: Trigger mq-process for remaining PRs
+        if: steps.dequeue.outputs.in_batch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+          if [[ "$QUEUE_LEN" -gt 0 ]]; then
+            gh workflow run mq-process.yml \
+              --repo "${{ github.repository }}" \
+              --ref "${TARGET_BRANCH}" \
+              --field reason="triggered by dequeue of PR #${{ steps.pr.outputs.pr_num }}"
+          fi

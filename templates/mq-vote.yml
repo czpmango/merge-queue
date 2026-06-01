@@ -1,0 +1,14 @@
+# Merge Queue – Vote trigger
+# Copy this file to your repo's .github/workflows/mq-vote.yml
+name: MQ Vote
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  vote:
+    uses: czpmango/merge-queue/.github/workflows/_mq-vote.yml@main
+    with:
+      target_branch: master  # Change to your target branch
+    secrets: inherit

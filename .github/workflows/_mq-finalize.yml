@@ -1,0 +1,470 @@
+# Merge Queue – Finalize (Reusable)
+#
+# Called by consumer repos when mq-ci finishes or when all votes are collected.
+# On success: merges PRs into target branch.
+# On failure: removes head PR from queue, re-queues rest, cleans up.
+
+name: _mq-finalize
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      merge_method:
+        description: 'Merge method: squash, merge, or rebase'
+        type: string
+        default: 'squash'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: merge-queue-state
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  finalize:
+    name: finalize
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Configure git identity
+        run: |
+          git config user.name "Merge Queue Bot"
+          git config user.email "mq-bot@users.noreply.github.com"
+
+      - name: Read queue state
+        id: state
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          BATCH=$(echo "$STATE" | jq -c '.current_batch')
+          echo "batch=${BATCH}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$BATCH" == "null" || -z "$BATCH" ]]; then
+            echo "No active batch, nothing to finalize"
+            echo "has_batch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "has_batch=true" >> "$GITHUB_OUTPUT"
+          MQ_BRANCH=$(echo "$BATCH" | jq -r '.branch')
+          echo "mq_branch=${MQ_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "batch_prs=$(echo "$BATCH" | jq -c '.prs')" >> "$GITHUB_OUTPUT"
+          echo "pr_list=$(echo "$BATCH" | jq -r '.prs[]' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          echo "auto_merge=$(echo "$BATCH" | jq -r '.auto_merge')" >> "$GITHUB_OUTPUT"
+
+      - name: Validate this run matches active batch
+        id: validate
+        if: steps.state.outputs.has_batch == 'true'
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          WORKFLOW_BRANCH="${{ github.event.workflow_run.head_branch }}"
+          WORKFLOW_HEAD_SHA="${{ github.event.workflow_run.head_sha }}"
+          BATCH_BRANCH="${{ steps.state.outputs.mq_branch }}"
+          BATCH_BRANCH_SHA=""
+
+          if [[ -z "$BATCH_BRANCH" ]]; then
+            echo "Active batch is missing branch metadata — treating this run as stale"
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            BATCH_BRANCH_SHA=$(git ls-remote origin "refs/heads/${BATCH_BRANCH}" | awk '{print $1}')
+            if [[ "$WORKFLOW_BRANCH" == "$BATCH_BRANCH" && -n "$WORKFLOW_HEAD_SHA" && -n "$BATCH_BRANCH_SHA" && "$WORKFLOW_HEAD_SHA" == "$BATCH_BRANCH_SHA" ]]; then
+              echo "Branch and SHA match active batch: ${BATCH_BRANCH}@${BATCH_BRANCH_SHA}"
+              echo "stale=false" >> "$GITHUB_OUTPUT"
+            elif [[ -n "$WORKFLOW_HEAD_SHA" && -n "$BATCH_BRANCH_SHA" && "$WORKFLOW_HEAD_SHA" == "$BATCH_BRANCH_SHA" ]]; then
+              echo "Branch name mismatch but SHA matches active batch"
+              echo "stale=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Branch mismatch: workflow_run.head_branch=${WORKFLOW_BRANCH}, batch.branch=${BATCH_BRANCH}"
+              echo "stale=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      # -----------------------------------------------------------------------
+      # SUCCESS PATH
+      # -----------------------------------------------------------------------
+
+      - name: Update PR statuses to CI success
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          ((github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+           github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+        run: |
+          BATCH="${MQ_BATCH}"
+          for PR_NUM in ${{ steps.state.outputs.pr_list }}; do
+            PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .sha')
+            if [[ -z "${PR_SHA}" || "${PR_SHA}" == "null" ]]; then
+              continue
+            fi
+            gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+              -X POST \
+              -f state=success \
+              -f context="merge-queue / CI" \
+              -f description="CI passed" \
+              -f target_url="${RUN_URL}"
+            echo "PR #${PR_NUM}: status → success"
+          done
+
+      - name: Request votes from PR authors
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          steps.state.outputs.auto_merge == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+        run: |
+          BATCH="${MQ_BATCH}"
+          for PR_NUM in ${{ steps.state.outputs.pr_list }}; do
+            PR_AUTO_MERGE=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .auto_merge')
+            if [[ "${PR_AUTO_MERGE}" == "true" ]]; then
+              echo "PR #${PR_NUM} is auto-merge, skipping vote request"
+              continue
+            fi
+            PR_AUTHOR=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .author')
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "$(printf '✅ **Merge Queue**: CI passed!\n\n@%s — PR #%s requires manual approval to merge. Please reply:\n\n```\n/approve-merge\n```\n\nCI run: %s' "$PR_AUTHOR" "$PR_NUM" "$RUN_URL")"
+          done
+
+      - name: Validate PR HEADs have not changed since batch was formed
+        id: sha_check
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          ((github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.state.outputs.auto_merge == 'true') ||
+           github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+        run: |
+          BATCH="${MQ_BATCH}"
+          STALE_PRS=()
+          for PR_NUM in ${{ steps.state.outputs.pr_list }}; do
+            RECORDED_SHA=$(echo "$BATCH" | jq -r --argjson n "$PR_NUM" '.pr_details[] | select(.pr == $n) | .sha')
+            CURRENT_SHA=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" --jq '.head.sha')
+            if [[ "$RECORDED_SHA" != "$CURRENT_SHA" ]]; then
+              echo "PR #${PR_NUM}: recorded=${RECORDED_SHA} current=${CURRENT_SHA} — STALE"
+              STALE_PRS+=("$PR_NUM")
+            else
+              echo "PR #${PR_NUM}: SHA matches (${RECORDED_SHA}) — OK"
+            fi
+          done
+          if [[ ${#STALE_PRS[@]} -gt 0 ]]; then
+            echo "sha_ok=false" >> "$GITHUB_OUTPUT"
+            echo "stale_prs=${STALE_PRS[*]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha_ok=true" >> "$GITHUB_OUTPUT"
+            echo "stale_prs=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Abort merge — PR HEADs have changed
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.sha_check.outputs.sha_ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+        run: |
+          STALE="${{ steps.sha_check.outputs.stale_prs }}"
+          for PR_NUM in ${{ steps.state.outputs.pr_list }}; do
+            if echo " ${STALE} " | grep -qw "${PR_NUM}"; then
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "⚠️ **Merge Queue**: Merge aborted — PR #${PR_NUM} has received new commits since the batch was formed. The batch has been invalidated. Please re-enqueue after the new commits are ready."
+            else
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "⚠️ **Merge Queue**: Merge aborted — another PR in the batch received new commits, invalidating the batch. Your PR remains in the queue and will be automatically re-batched."
+              PR_SHA=$(echo "${MQ_BATCH}" | jq -r --argjson n "$PR_NUM" '.pr_details[] | select(.pr == $n) | .sha')
+              if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+                gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                  -X POST \
+                  -f state=pending \
+                  -f context="merge-queue / CI" \
+                  -f description="Batch invalidated — rebuilding" \
+                  -f target_url="https://github.com/${{ github.repository }}/actions"
+              fi
+            fi
+          done
+          exit 1
+
+      - name: Merge PRs into target branch sequentially
+        id: merge
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.sha_check.outputs.sha_ok == 'true' &&
+          ((github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && steps.state.outputs.auto_merge == 'true') ||
+           github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+          MERGE_METHOD: ${{ inputs.merge_method }}
+        run: |
+          python3 .mq-tools/scripts/mq.py set-merging
+
+          MERGE_OK=""
+          MERGE_FAILED=""
+          BATCH="${MQ_BATCH}"
+          for PR_NUM in ${{ steps.state.outputs.pr_list }}; do
+            echo "=== Merging PR #${PR_NUM} ==="
+            PR_TITLE=$(gh pr view "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --json title -q '.title' 2>/dev/null || echo "PR #${PR_NUM}")
+            PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" \
+              '.pr_details[] | select(.pr == $n) | .sha')
+            if MERGE_RESP=$(timeout 60s gh api \
+              "repos/${{ github.repository }}/pulls/${PR_NUM}/merge" \
+              -X PUT \
+              -f merge_method="${MERGE_METHOD}" \
+              -f commit_title="${PR_TITLE} (#${PR_NUM})" \
+              -f sha="${PR_SHA}" 2>&1); then
+              echo "PR #${PR_NUM} merged successfully"
+              MERGE_OK="${MERGE_OK} ${PR_NUM}"
+            else
+              MERGE_RC=$?
+              echo "PR #${PR_NUM} merge failed (rc=${MERGE_RC}): ${MERGE_RESP}"
+              MERGE_FAILED="${MERGE_FAILED} ${PR_NUM}"
+            fi
+          done
+          echo "merge_ok=${MERGE_OK## }" >> "$GITHUB_OUTPUT"
+          echo "merge_failed=${MERGE_FAILED## }" >> "$GITHUB_OUTPUT"
+          if [[ -n "${MERGE_OK## }" ]]; then
+            echo "ff_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ff_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Comment and update status on merged PRs
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.merge.outputs.ff_ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+          MQ_MERGE_OK: ${{ steps.merge.outputs.merge_ok }}
+          MQ_PR_LIST: ${{ steps.state.outputs.pr_list }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          BATCH="${MQ_BATCH}"
+          MERGE_OK=" ${MQ_MERGE_OK} "
+          for PR_NUM in ${MQ_PR_LIST}; do
+            PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .sha')
+            if echo "${MERGE_OK}" | grep -qw "${PR_NUM}"; then
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "✅ **Merge Queue**: PR #${PR_NUM} passed CI and merged into ${TARGET_BRANCH}."
+              if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+                gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                  -X POST \
+                  -f state=success \
+                  -f context="merge-queue / CI" \
+                  -f description="Merged into ${TARGET_BRANCH} via merge queue" \
+                  -f target_url="${RUN_URL}"
+              fi
+            else
+              gh pr comment "${PR_NUM}" \
+                --repo "${{ github.repository }}" \
+                --body "❌ **Merge Queue**: PR #${PR_NUM} failed to merge into ${TARGET_BRANCH} (likely a conflict introduced by a co-batch PR that merged first). Please rebase your branch and re-enqueue."
+              if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+                gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                  -X POST \
+                  -f state=error \
+                  -f context="merge-queue / CI" \
+                  -f description="Merge conflict — rebase and re-enqueue" \
+                  -f target_url="${RUN_URL}"
+              fi
+            fi
+          done
+
+      - name: Comment and clear batch when all merges failed
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.sha_check.outputs.sha_ok == 'true' &&
+          steps.merge.outputs.ff_ok == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+          MQ_PR_LIST: ${{ steps.state.outputs.pr_list }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          BATCH="${MQ_BATCH}"
+          for PR_NUM in ${MQ_PR_LIST}; do
+            PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${PR_NUM}" '.pr_details[] | select(.pr == $n) | .sha')
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body "❌ **Merge Queue**: PR #${PR_NUM} failed to merge into ${TARGET_BRANCH}. No PR in this batch merged successfully. Please rebase your branch and re-enqueue."
+            if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+              gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+                -X POST \
+                -f state=error \
+                -f context="merge-queue / CI" \
+                -f description="No PRs in the batch merged — rebase and re-enqueue" \
+                -f target_url="${RUN_URL}"
+            fi
+          done
+
+      - name: Clear batch when all merges failed
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.sha_check.outputs.sha_ok == 'true' &&
+          steps.merge.outputs.ff_ok == 'false'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: python3 .mq-tools/scripts/mq.py clear-batch
+
+      - name: Update state on success
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.merge.outputs.ff_ok == 'true'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: python3 .mq-tools/scripts/mq.py succeed-batch
+
+      - name: Mark finalization complete
+        id: finalization
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          ((steps.sha_check.outputs.sha_ok == 'true' &&
+            (steps.merge.outputs.ff_ok == 'true' || steps.merge.outputs.ff_ok == 'false')) ||
+           (github.event_name != 'workflow_dispatch' && github.event.workflow_run.conclusion != 'success'))
+        run: echo "complete=true" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # FAILURE PATH
+      # -----------------------------------------------------------------------
+      - name: Remove head PR from queue
+        id: fail_batch
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          github.event_name != 'workflow_dispatch' &&
+          github.event.workflow_run.conclusion != 'success'
+        env:
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          RESULT=$(python3 .mq-tools/scripts/mq.py fail-batch)
+          REMOVED_PR=$(echo "$RESULT" | jq -r '.pr')
+          REMOVED_AUTHOR=$(echo "$RESULT" | jq -r '.author // ""')
+          echo "removed_pr=${REMOVED_PR}" >> "$GITHUB_OUTPUT"
+          echo "removed_author=${REMOVED_AUTHOR}" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on failed PR
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          github.event_name != 'workflow_dispatch' &&
+          github.event.workflow_run.conclusion != 'success' &&
+          steps.fail_batch.outputs.removed_pr != 'null'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          REMOVED_PR: ${{ steps.fail_batch.outputs.removed_pr }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          MQ_BATCH: ${{ steps.state.outputs.batch }}
+        run: |
+          gh pr comment "${REMOVED_PR}" \
+            --repo "${{ github.repository }}" \
+            --body "❌ **Merge Queue**: CI failed. PR #${REMOVED_PR} has been removed from the queue. Please investigate and re-enqueue."$'\n\n'"Failed CI run: ${RUN_URL}"
+          BATCH="${MQ_BATCH}"
+          PR_SHA=$(echo "${BATCH}" | jq -r --argjson n "${REMOVED_PR}" '.pr_details[] | select(.pr == $n) | .sha')
+          if [[ -n "${PR_SHA}" && "${PR_SHA}" != "null" ]]; then
+            gh api "repos/${{ github.repository }}/statuses/${PR_SHA}" \
+              -X POST \
+              -f state=failure \
+              -f context="merge-queue / CI" \
+              -f description="CI failed in merge queue" \
+              -f target_url="${RUN_URL}"
+          fi
+
+      # -----------------------------------------------------------------------
+      # CLEANUP
+      # -----------------------------------------------------------------------
+      - name: Delete temporary MQ branch
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.finalization.outputs.complete == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          MQ_BRANCH="${{ steps.state.outputs.mq_branch }}"
+          git push origin --delete "${MQ_BRANCH}" 2>/dev/null || true
+          echo "Deleted ${MQ_BRANCH}"
+
+      - name: Notify next queue for /mq-ci
+        if: |
+          steps.state.outputs.has_batch == 'true' &&
+          steps.validate.outputs.stale == 'false' &&
+          steps.finalization.outputs.complete == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+
+          if [[ "$QUEUE_LEN" -eq 0 ]]; then
+            echo "Queue empty, nothing to notify"
+            exit 0
+          fi
+
+          QUEUE_TABLE=$(echo "$STATE" | jq -r '
+            .queue | to_entries[] |
+            "  " + (.key + 1 | tostring) + ". #" + (.value.pr | tostring) + " — " + .value.title + " (@" + .value.author + ")" +
+            if .value.auto_merge then " ⚡ auto-merge" else " 🔒 /approve-merge required" end
+          ')
+          PR_LIST=$(echo "$STATE" | jq -r '.queue[].pr')
+          BODY=$(printf '🚦 **Merge Queue**: The previous batch has completed. Ready to start the next CI batch!\n\n**Current queue (%s PR(s)):**\n%s\n\nAny author in the queue can start the CI batch by replying:\n\n```\n/mq-ci\n```\n\n> ⚡ auto-merge after CI passes  |  🔒 author must `/approve-merge` after CI passes' \
+            "$QUEUE_LEN" "$QUEUE_TABLE")
+          for PR_NUM in $PR_LIST; do
+            echo "$BODY" > /tmp/mq-next.md
+            gh pr comment "${PR_NUM}" \
+              --repo "${{ github.repository }}" \
+              --body-file /tmp/mq-next.md
+          done

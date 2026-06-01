@@ -1,0 +1,117 @@
+# Merge Queue – Show Status (Reusable)
+#
+# Called by consumer repos when someone comments "/mq-show" on a PR.
+# Replies with a formatted snapshot of the current merge queue state.
+
+name: _mq-show
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Target branch for merge queue'
+        type: string
+        default: 'master'
+      mq_version:
+        description: 'Git ref of czpmango/merge-queue to use for mq.py'
+        type: string
+        default: 'main'
+    secrets:
+      GH_PAT:
+        required: true
+
+concurrency:
+  group: mq-show-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  show:
+    name: show
+    runs-on: ubuntu-24.04
+    if: |
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.type != 'Bot' &&
+      github.event.comment.user.login != 'github-actions[bot]' &&
+      startsWith(github.event.comment.body, '/mq-show')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+          fetch-depth: 0
+
+      - name: Checkout merge-queue tools
+        uses: actions/checkout@v4
+        with:
+          repository: czpmango/merge-queue
+          ref: ${{ inputs.mq_version }}
+          path: .mq-tools
+
+      - name: Format and post queue status
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MQ_REPO_DIR: ${{ github.workspace }}
+        run: |
+          STATE=$(python3 .mq-tools/scripts/mq.py get-state)
+          PR_NUM="${{ github.event.issue.number }}"
+          REPO="${{ github.repository }}"
+
+          HAS_BATCH=$(echo "$STATE" | jq 'if .current_batch != null then "true" else "false" end' -r)
+
+          if [[ "$HAS_BATCH" == "true" ]]; then
+            BATCH=$(echo "$STATE" | jq -c '.current_batch')
+            BRANCH=$(echo "$BATCH" | jq -r '.branch // "(unknown)"')
+            STARTED=$(echo "$BATCH" | jq -r '.started_at // ""')
+            IS_MERGING=$(echo "$BATCH" | jq -r '.merging // false')
+            AUTO_MERGE=$(echo "$BATCH" | jq -r '.auto_merge')
+
+            if [[ "$IS_MERGING" == "true" ]]; then
+              BATCH_STATUS="🔀 Merging into ${{ inputs.target_branch }}"
+            elif [[ "$AUTO_MERGE" == "true" ]]; then
+              BATCH_STATUS="⚙️ CI running (auto-merge)"
+            else
+              BATCH_STATUS="⚙️ CI running (awaiting votes)"
+            fi
+
+            BATCH_ROWS=$(echo "$BATCH" | jq -r --argjson votes "$(echo "$BATCH" | jq '.votes // {}')" '
+              .pr_details[] |
+              . as $pr |
+              if .auto_merge then
+                "| #" + (.pr | tostring) + " | " + .title + " | @" + .author + " | ⚡ auto-merge |"
+              elif ($votes[(.pr | tostring)] == "approved") then
+                "| #" + (.pr | tostring) + " | " + .title + " | @" + .author + " | ✅ approved |"
+              else
+                "| #" + (.pr | tostring) + " | " + .title + " | @" + .author + " | ⏳ pending `/approve-merge` |"
+              end
+            ')
+
+            BATCH_SECTION=$(printf '### 🔄 Current Batch — %s\n\n**Branch:** `%s`  \n**Started:** %s\n\n| PR | Title | Author | Vote |\n|---|---|---|---|\n%s\n' \
+              "$BATCH_STATUS" "$BRANCH" "$STARTED" "$BATCH_ROWS")
+          else
+            BATCH_SECTION=$(printf '### 🔄 Current Batch\n\n_No batch is currently running._')
+          fi
+
+          QUEUE_LEN=$(echo "$STATE" | jq '.queue | length')
+
+          if [[ "$QUEUE_LEN" -eq 0 ]]; then
+            QUEUE_SECTION=$(printf '### 📋 Waiting Queue\n\n_Queue is empty._')
+          else
+            QUEUE_ROWS=$(echo "$STATE" | jq -r '
+              .queue | to_entries[] |
+              "| " + (.key + 1 | tostring) + " | #" + (.value.pr | tostring) + " | " + .value.title + " | @" + .value.author + " | " + (if .value.auto_merge then "⚡ auto-merge" else "🔑 manual" end) + " |"
+            ')
+            QUEUE_SECTION=$(printf '### 📋 Waiting Queue (%d PR%s)\n\n| # | PR | Title | Author | Mode |\n|---|---|---|---|---|\n%s\n' \
+              "$QUEUE_LEN" "$([ "$QUEUE_LEN" -eq 1 ] && echo '' || echo 's')" "$QUEUE_ROWS")
+          fi
+
+          BODY=$(printf '## 🚦 Merge Queue Status\n\n%s\n\n%s\n\n---\n_Triggered by @%s · [Workflow run](%s/actions)_' \
+            "$BATCH_SECTION" "$QUEUE_SECTION" \
+            "${{ github.event.comment.user.login }}" \
+            "${{ github.server_url }}/${{ github.repository }}")
+
+          gh pr comment "${PR_NUM}" \
+            --repo "${REPO}" \
+            --body "$BODY"
